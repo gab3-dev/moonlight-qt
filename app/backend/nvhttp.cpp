@@ -535,6 +535,72 @@ NvHTTP::getBoxArt(int appId)
     return image;
 }
 
+bool
+NvHTTP::getClipboard(QString& text, int timeoutMs)
+{
+    if (httpsPort() == 0) {
+        return false;
+    }
+
+    try {
+        QUrl url = buildCommandUrl(m_BaseUrlHttps, "actions/clipboard", "type=text");
+        QNetworkReply* reply = openConnection(url,
+                                              nullptr,
+                                              QString(),
+                                              timeoutMs,
+                                              NvLogLevel::NVLL_ERROR);
+        int httpStatusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QByteArray data = reply->readAll();
+        delete reply;
+
+        if (httpStatusCode != 200) {
+            qWarning() << "Apollo getClipboard failed with HTTP status:" << httpStatusCode;
+            return false;
+        }
+
+        text = QString::fromUtf8(data);
+        return true;
+    }
+    catch (const QtNetworkReplyException& e) {
+        qWarning() << "Apollo getClipboard request failed:" << e.toQString();
+        return false;
+    }
+}
+
+bool
+NvHTTP::setClipboard(const QString& text, int timeoutMs)
+{
+    if (httpsPort() == 0) {
+        return false;
+    }
+
+    try {
+        QUrl url = buildCommandUrl(m_BaseUrlHttps, "actions/clipboard", "type=text");
+        QByteArray payload = text.toUtf8();
+        QNetworkReply* reply = openConnection(url,
+                                              &payload,
+                                              "text/plain; charset=utf-8",
+                                              timeoutMs,
+                                              NvLogLevel::NVLL_ERROR);
+        int httpStatusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QByteArray data = reply->readAll();
+        delete reply;
+
+        // Apollo returns HTTP 200 with an empty body on success.
+        // Vanilla Sunshine returns HTTP 200 with a 404 XML body.
+        if (httpStatusCode != 200 || !data.isEmpty()) {
+            qWarning() << "Apollo setClipboard failed with HTTP status:" << httpStatusCode;
+            return false;
+        }
+
+        return true;
+    }
+    catch (const QtNetworkReplyException& e) {
+        qWarning() << "Apollo setClipboard request failed:" << e.toQString();
+        return false;
+    }
+}
+
 QByteArray
 NvHTTP::getXmlStringFromHex(QString xml,
                             QString tagName)
@@ -644,12 +710,10 @@ NvHTTP::openConnectionToByteArray(QUrl url,
     return ret;
 }
 
-QNetworkReply*
-NvHTTP::openConnection(QUrl baseUrl,
-                       QString command,
-                       QString arguments,
-                       int timeoutMs,
-                       NvLogLevel logLevel)
+QUrl
+NvHTTP::buildCommandUrl(QUrl baseUrl,
+                        QString command,
+                        QString arguments)
 {
     // Build a URL for the request
     QUrl url(baseUrl);
@@ -660,7 +724,17 @@ NvHTTP::openConnection(QUrl baseUrl,
                  "&uuid=" + QUuid::createUuid().toRfc4122().toHex() +
                  ((arguments != nullptr) ? ("&" + arguments) : ""));
 
-    return openConnection(url, nullptr, QString(), timeoutMs, logLevel);
+    return url;
+}
+
+QNetworkReply*
+NvHTTP::openConnection(QUrl baseUrl,
+                       QString command,
+                       QString arguments,
+                       int timeoutMs,
+                       NvLogLevel logLevel)
+{
+    return openConnection(buildCommandUrl(baseUrl, command, arguments), nullptr, QString(), timeoutMs, logLevel);
 }
 
 QNetworkReply*

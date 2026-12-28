@@ -192,6 +192,12 @@ public:
     QImage
     getBoxArt(int appId);
 
+    bool
+    getClipboard(QString& text, int timeoutMs = 3000);
+
+    bool
+    setClipboard(const QString& text, int timeoutMs = 3000);
+
     static
     QVector<NvDisplayMode>
     getDisplayModeList(QString serverInfo);
@@ -199,6 +205,11 @@ public:
     QUrl m_BaseUrlHttp;
     QUrl m_BaseUrlHttps;
 private:
+    QUrl
+    buildCommandUrl(QUrl baseUrl,
+                    QString command,
+                    QString arguments);
+
     void
     handleSslErrors(QNetworkReply* reply, const QList<QSslError>& errors);
 

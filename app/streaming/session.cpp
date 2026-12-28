@@ -29,10 +29,14 @@
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
 #define SDL_CODE_CONNECTION_TERMINATED 106
+#define SDL_CODE_CLIPBOARD_RECEIVED 107
 
 #include <openssl/rand.h>
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRunnable>
 #include <QThread>
 #include <QThreadPool>
@@ -72,12 +76,100 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
 Session* Session::s_ActiveSession;
 QSemaphore Session::s_ActiveSessionSemaphore(1);
 
+struct ApolloClipboardState
+{
+    NvAddress activeAddress;
+    uint16_t activeHttpsPort = 0;
+    QSslCertificate serverCert;
+    bool preferHttps = false;
+    bool useTrueUid = true;
+    bool canRead = false;
+    bool canSet = false;
+    std::atomic<bool> sessionActive{true};
+    std::atomic<bool> requestInFlight{false};
+    QMutex mutex;
+    QString lastSyncedText;
+};
+
+class ApolloClipboardTask : public QRunnable
+{
+public:
+    enum Mode {
+        Push,
+        Pull
+    };
+
+    ApolloClipboardTask(QSharedPointer<ApolloClipboardState> state, Mode mode, QString text = QString()) :
+        m_State(std::move(state)),
+        m_Mode(mode),
+        m_Text(std::move(text))
+    {
+    }
+
+    void run() override
+    {
+        if (!m_State->sessionActive.load(std::memory_order_acquire)) {
+            m_State->requestInFlight.store(false, std::memory_order_release);
+            return;
+        }
+
+        NvHTTP http(m_State->activeAddress,
+                    m_State->activeHttpsPort,
+                    m_State->serverCert,
+                    m_State->useTrueUid,
+                    nullptr,
+                    m_State->preferHttps);
+
+        if (m_Mode == Push) {
+            if (http.setClipboard(m_Text)) {
+                QMutexLocker lock(&m_State->mutex);
+                m_State->lastSyncedText = m_Text;
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Apollo clipboard push succeeded (%d bytes)",
+                            (int)m_Text.toUtf8().size());
+            }
+        }
+        else {
+            QString remoteText;
+            if (http.getClipboard(remoteText) &&
+                    !remoteText.isEmpty() &&
+                    m_State->sessionActive.load(std::memory_order_acquire)) {
+                bool changed = false;
+                {
+                    QMutexLocker lock(&m_State->mutex);
+                    changed = (m_State->lastSyncedText != remoteText);
+                }
+
+                if (changed) {
+                    SDL_Event event = {};
+                    event.type = SDL_USEREVENT;
+                    event.user.code = SDL_CODE_CLIPBOARD_RECEIVED;
+                    event.user.data1 = new QString(remoteText);
+                    if (SDL_PushEvent(&event) <= 0) {
+                        delete static_cast<QString*>(event.user.data1);
+                    }
+                }
+            }
+        }
+
+        m_State->requestInFlight.store(false, std::memory_order_release);
+    }
+
+private:
+    QSharedPointer<ApolloClipboardState> m_State;
+    Mode m_Mode;
+    QString m_Text;
+};
+
 static void drainPendingSessionEvents()
 {
     SDL_Event event;
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_USEREVENT, SDL_USEREVENT) > 0) {
         if (event.user.code == SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS) {
             SDL_free(event.user.data2);
+        }
+        else if (event.user.code == SDL_CODE_CLIPBOARD_RECEIVED) {
+            delete static_cast<QString*>(event.user.data1);
         }
     }
 
@@ -1651,6 +1743,164 @@ void Session::notifyMouseEmulationMode(bool enabled)
     }
 }
 
+void Session::initClipboardSync()
+{
+    m_ClipboardState.reset();
+
+    if (!m_Preferences->clipboardSync || !m_Computer) {
+        return;
+    }
+
+    QSharedPointer<ApolloClipboardState> state;
+    {
+        QReadLocker lock(&m_Computer->lock);
+        if (!m_Computer->hasApolloPermissions) {
+            return;
+        }
+
+        bool canRead = m_Computer->canReadClipboard();
+        bool canSet = m_Computer->canSetClipboard();
+        if (!canRead && !canSet) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Apollo host detected, but clipboard read/set permissions are disabled for this client");
+            return;
+        }
+
+        if (m_Computer->activeAddress.isNull() || m_Computer->activeHttpsPort == 0) {
+            return;
+        }
+
+        state = QSharedPointer<ApolloClipboardState>::create();
+        state->activeAddress = m_Computer->activeAddress;
+        state->activeHttpsPort = m_Computer->activeHttpsPort;
+        state->serverCert = m_Computer->serverCert;
+        state->preferHttps = m_Computer->isCaTrustedIdentity();
+        state->useTrueUid = !m_Computer->isNvidiaServerSoftware;
+        state->canRead = canRead;
+        state->canSet = canSet;
+    }
+
+    m_ClipboardState = std::move(state);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Apollo clipboard sync enabled (read=%d, set=%d)",
+                m_ClipboardState->canRead ? 1 : 0,
+                m_ClipboardState->canSet ? 1 : 0);
+}
+
+void Session::pushClipboardToHost()
+{
+    if (!m_ClipboardState || !m_ClipboardState->canSet ||
+            !m_ClipboardState->sessionActive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (!SDL_HasClipboardText()) {
+        return;
+    }
+
+    char* rawText = SDL_GetClipboardText();
+    if (rawText == nullptr) {
+        return;
+    }
+
+    QString text = QString::fromUtf8(rawText);
+    SDL_free(rawText);
+    if (text.isEmpty()) {
+        return;
+    }
+
+    {
+        QMutexLocker lock(&m_ClipboardState->mutex);
+        if (m_ClipboardState->lastSyncedText == text) {
+            return;
+        }
+    }
+
+    bool expected = false;
+    if (!m_ClipboardState->requestInFlight.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    QThreadPool::globalInstance()->start(
+                new ApolloClipboardTask(m_ClipboardState, ApolloClipboardTask::Push, std::move(text)));
+}
+
+void Session::pullClipboardFromHost(bool synchronous)
+{
+    if (!m_ClipboardState || !m_ClipboardState->canRead) {
+        return;
+    }
+
+    if (synchronous) {
+        NvHTTP http(m_ClipboardState->activeAddress,
+                    m_ClipboardState->activeHttpsPort,
+                    m_ClipboardState->serverCert,
+                    m_ClipboardState->useTrueUid,
+                    nullptr,
+                    m_ClipboardState->preferHttps);
+        QString remoteText;
+        if (http.getClipboard(remoteText, 1000) && !remoteText.isEmpty()) {
+            applyRemoteClipboardText(remoteText, true);
+        }
+        return;
+    }
+
+    if (!m_ClipboardState->sessionActive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    bool expected = false;
+    if (!m_ClipboardState->requestInFlight.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    QThreadPool::globalInstance()->start(
+                new ApolloClipboardTask(m_ClipboardState, ApolloClipboardTask::Pull));
+}
+
+void Session::applyRemoteClipboardText(const QString& text, bool persistAfterExit)
+{
+    if (!m_ClipboardState || text.isEmpty()) {
+        return;
+    }
+
+    bool changed = false;
+    {
+        QMutexLocker lock(&m_ClipboardState->mutex);
+        if (m_ClipboardState->lastSyncedText != text) {
+            m_ClipboardState->lastSyncedText = text;
+            changed = true;
+        }
+    }
+
+    if (!changed) {
+        return;
+    }
+
+    QByteArray utf8 = text.toUtf8();
+    if (persistAfterExit && m_QtWindow != nullptr) {
+        // Use QClipboard on disconnect so X11/Qt retains ownership after SDL_DestroyWindow().
+        if (QClipboard* clipboard = QGuiApplication::clipboard()) {
+            clipboard->setText(text);
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Apollo clipboard pull succeeded on exit (%d bytes)",
+                        (int)utf8.size());
+            return;
+        }
+    }
+
+    if (SDL_SetClipboardText(utf8.constData()) == 0) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Apollo clipboard pull succeeded (%d bytes)",
+                    (int)utf8.size());
+    }
+    else {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Failed to update local clipboard: %s",
+                    SDL_GetError());
+    }
+}
+
 class AsyncConnectionStartThread : public QThread
 {
 public:
@@ -1884,6 +2134,10 @@ void Session::interrupt()
 
 void Session::dispatchDeferredCleanup()
 {
+    if (m_ClipboardState) {
+        m_ClipboardState->sessionActive.store(false, std::memory_order_release);
+    }
+
     // Interrupt the connection immediately so moonlight-common-c does not
     // spawn new termination callbacks before LiStopConnection() runs.
     LiInterruptConnection();
@@ -1988,7 +2242,7 @@ void Session::exec()
 #ifdef Q_OS_DARWIN
     std::string windowName = QString(m_Computer->name).toStdString();
 #else
-    std::string windowName = QString(m_Computer->name + " - Moonlight").toStdString();
+    std::string windowName = QString(m_Computer->name + " - Moonlight Apollo").toStdString();
 #endif
 
     m_Window = SDL_CreateWindow(windowName.c_str(),
@@ -2096,6 +2350,12 @@ void Session::exec()
     // Start rich presence to indicate we're in game
     RichPresenceManager presence(*m_Preferences, m_App.name);
 
+    // Initialize Apollo clipboard sync if supported and permitted by host
+    initClipboardSync();
+    if (m_ClipboardState && (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_INPUT_FOCUS)) {
+        pushClipboardToHost();
+    }
+
     // Toggle the stats overlay if requested by the user
     m_OverlayManager.setOverlayState(Overlay::OverlayDebug, m_Preferences->showPerformanceOverlay);
 
@@ -2156,6 +2416,13 @@ void Session::exec()
             case SDL_CODE_CONNECTION_TERMINATED:
                 handleConnectionTerminated(static_cast<int>(reinterpret_cast<intptr_t>(event.user.data1)));
                 goto DispatchDeferredCleanup;
+            case SDL_CODE_CLIPBOARD_RECEIVED:
+            {
+                QString* remoteText = static_cast<QString*>(event.user.data1);
+                applyRemoteClipboardText(*remoteText);
+                delete remoteText;
+                break;
+            }
             case SDL_CODE_GAMECONTROLLER_RUMBLE:
                 m_InputHandler->rumble((uint16_t)(uintptr_t)event.user.data1,
                                        (uint16_t)((uintptr_t)event.user.data2 >> 16),
@@ -2199,12 +2466,14 @@ void Session::exec()
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted.store(true, std::memory_order_relaxed);
                 }
+                pullClipboardFromHost();
                 m_InputHandler->notifyFocusLost();
                 break;
             case SDL_WINDOWEVENT_FOCUS_GAINED:
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted.store(false, std::memory_order_relaxed);
                 }
+                pushClipboardToHost();
                 m_InputHandler->notifyFocusGained();
                 break;
             case SDL_WINDOWEVENT_LEAVE:
@@ -2465,6 +2734,15 @@ void Session::exec()
 DispatchDeferredCleanup:
     // Switch back to synchronous logging mode
     StreamUtils::exitAsyncLoggingMode();
+
+    // Perform a final bounded clipboard pull before tearing down the session
+    // so Apollo still recognizes our stream session as active.
+    if (m_ClipboardState) {
+        m_ClipboardState->sessionActive.store(false, std::memory_order_release);
+        if (!m_UnexpectedTermination) {
+            pullClipboardFromHost(true);
+        }
+    }
 
     // Uncapture the mouse and hide the window immediately,
     // so we can return to the Qt GUI ASAP.

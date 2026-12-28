@@ -977,9 +977,10 @@ int main(int argc, char *argv[])
 #endif
 
     // This is necessary to show our icon correctly on Wayland
-    app.setDesktopFileName("com.moonlight_stream.Moonlight");
-    qputenv("SDL_VIDEO_WAYLAND_WMCLASS", "com.moonlight_stream.Moonlight");
-    qputenv("SDL_VIDEO_X11_WMCLASS", "com.moonlight_stream.Moonlight");
+    QGuiApplication::setApplicationDisplayName("Moonlight Apollo");
+    app.setDesktopFileName("com.moonlight_stream.MoonlightApollo");
+    qputenv("SDL_VIDEO_WAYLAND_WMCLASS", "com.moonlight_stream.MoonlightApollo");
+    qputenv("SDL_VIDEO_X11_WMCLASS", "com.moonlight_stream.MoonlightApollo");
 
     // Register our C++ types for QML
     qmlRegisterType<ComputerModel>("ComputerModel", 1, 0, "ComputerModel");

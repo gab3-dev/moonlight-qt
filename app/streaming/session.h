@@ -97,6 +97,9 @@ public:
     }
 };
 
+class Session;
+struct ApolloClipboardState;
+
 class Session : public QObject
 {
     Q_OBJECT
@@ -180,6 +183,14 @@ private:
     void notifyMouseEmulationMode(bool enabled);
 
     void updateOptimalWindowDisplayMode();
+
+    void initClipboardSync();
+
+    void pushClipboardToHost();
+
+    void pullClipboardFromHost(bool synchronous = false);
+
+    void applyRemoteClipboardText(const QString& text, bool persistAfterExit = false);
 
     enum class DecoderAvailability {
         None,
@@ -288,6 +299,7 @@ private:
     Uint32 m_DropAudioEndTime;
 
     Overlay::OverlayManager m_OverlayManager;
+    QSharedPointer<ApolloClipboardState> m_ClipboardState;
 
     static CONNECTION_LISTENER_CALLBACKS k_ConnCallbacks;
     static Session* s_ActiveSession;

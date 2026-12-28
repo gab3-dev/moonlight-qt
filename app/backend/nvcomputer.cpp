@@ -74,6 +74,8 @@ NvComputer::NvComputer(QSettings& settings)
     this->isSupportedServerVersion = true;
     this->externalPort = this->remoteAddress.port();
     this->activeHttpsPort = 0;
+    this->hasApolloPermissions = false;
+    this->apolloPermissions = 0;
 }
 
 void NvComputer::setRemoteAddress(QHostAddress address)
@@ -263,6 +265,16 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->activeAddress = http.address();
     this->state = NvComputer::CS_ONLINE;
     this->isSupportedServerVersion = CompatFetcher::isGfeVersionSupported(this->gfeVersion);
+
+    QString permStr = NvHTTP::getXmlString(serverInfo, "Permission");
+    if (!permStr.isEmpty()) {
+        bool ok = false;
+        uint32_t perm = permStr.toUInt(&ok);
+        if (ok) {
+            this->hasApolloPermissions = true;
+            this->apolloPermissions = perm;
+        }
+    }
 }
 
 bool NvComputer::wake() const
@@ -632,6 +644,8 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(appVersion);
     ASSIGN_IF_CHANGED(isSupportedServerVersion);
     ASSIGN_IF_CHANGED(isNvidiaServerSoftware);
+    ASSIGN_IF_CHANGED(hasApolloPermissions);
+    ASSIGN_IF_CHANGED(apolloPermissions);
     ASSIGN_IF_CHANGED(maxLumaPixelsHEVC);
     ASSIGN_IF_CHANGED(gpuModel);
     if (this->isCaTrustedIdentity()) {

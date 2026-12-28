@@ -10,6 +10,13 @@
 #include <QSharedPointer>
 #include <QVector>
 
+// Apollo client permission flags (see Apollo src/crypto.h PERM enum)
+constexpr uint32_t APOLLO_PERM_CLIPBOARD_SET  = (1u << 16);
+constexpr uint32_t APOLLO_PERM_CLIPBOARD_READ = (1u << 17);
+constexpr uint32_t APOLLO_PERM_VIEW           = (1u << 25);
+constexpr uint32_t APOLLO_PERM_LAUNCH         = (1u << 26);
+constexpr uint32_t APOLLO_PERM_ALLOW_VIEW     = APOLLO_PERM_VIEW | APOLLO_PERM_LAUNCH;
+
 class CopySafeReadWriteLock : public QReadWriteLock
 {
 public:
@@ -53,6 +60,24 @@ public:
     isCaTrustedIdentity() const
     {
         return isCaTrustedServerId(serverId);
+    }
+
+    // Caller must hold lock (or be the sole owner)
+    bool
+    canReadClipboard() const
+    {
+        return hasApolloPermissions &&
+                (apolloPermissions & APOLLO_PERM_ALLOW_VIEW) != 0 &&
+                (apolloPermissions & APOLLO_PERM_CLIPBOARD_READ) != 0;
+    }
+
+    // Caller must hold lock (or be the sole owner)
+    bool
+    canSetClipboard() const
+    {
+        return hasApolloPermissions &&
+                (apolloPermissions & APOLLO_PERM_ALLOW_VIEW) != 0 &&
+                (apolloPermissions & APOLLO_PERM_CLIPBOARD_SET) != 0;
     }
 
     NvComputer() = default;
@@ -124,6 +149,8 @@ public:
     QString gpuModel;
     bool isSupportedServerVersion = false;
     QString legacyUniqueId;
+    bool hasApolloPermissions = false;
+    uint32_t apolloPermissions = 0;
 
     // Persisted traits
     NvAddress localAddress;
